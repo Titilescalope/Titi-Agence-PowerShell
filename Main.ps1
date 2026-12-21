@@ -46,12 +46,15 @@ catch {
 }
 
 # ---------------------------------------------------------------
-# MISSION 2 : provisionnement Active Directory
+# MISSION 2 : provisionnement Active Directory et DNS
 # ---------------------------------------------------------------
 try {
     Write-Host "`n--- Mission 2 : comptes Active Directory ---" -ForegroundColor Cyan
     New-AgenceUsers -CsvPath $config.CsvEmployes -DomainDN $config.DomainDN -DomainName $config.DomainName `
                     -Server $config.DomainControllerIP -Credential $cred -WhatIf:$WhatIfPreference
+
+    Write-Host "`n--- Mission 2 : enregistrements DNS ---" -ForegroundColor Cyan
+    Add-AgenceDnsRecords -CsvPath $config.CsvServeurs -ZoneName $config.DomainName -CimSession $cim -WhatIf:$WhatIfPreference
 }
 catch {
     Write-AgenceLog -Message "Erreur inattendue : $($_.Exception.Message)" -Niveau ERREUR

@@ -386,6 +386,62 @@ function New-AgenceUsers {
 }
 
 
+# --------------------------------------------------------------------------
+# Mission 2.2 : enregistrements DNS A
+# --------------------------------------------------------------------------
+function Add-AgenceDnsRecords {
+    <#
+    .SYNOPSIS
+        Crée les enregistrements A de serveurs.csv dans la zone DNS, via la CimSession.
+        Idempotent : un enregistrement existant n'est pas recréé. Supporte -WhatIf.
+    .PARAMETER CsvPath
+        Chemin du fichier serveurs.csv (colonnes Nom, IP).
+    .PARAMETER ZoneName
+        Zone DNS, ex : lab.local.
+    .PARAMETER CimSession
+        CimSession ouverte vers le contrôleur de domaine (Mission 1).
+    .EXAMPLE
+        Add-AgenceDnsRecords -CsvPath .\Data\serveurs.csv -ZoneName lab.local -CimSession $cim
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$ZoneName,
+
+        [Parameter(Mandatory = $true)]
+        [Microsoft.Management.Infrastructure.CimSession]$CimSession
+    )
+
+    $serveurs = Import-Csv -Path $CsvPath -Encoding UTF8
+
+    foreach ($serveur in $serveurs) {
+        try {
+            # 1. L'enregistrement existe-t-il déjà ?
+            $existant = Get-DnsServerResourceRecord -CimSession $CimSession -ZoneName $ZoneName -Name $serveur.Nom -RRType A -ErrorAction SilentlyContinue
+
+            if ($existant) {
+                Write-AgenceLog -Message "DNS : $($serveur.Nom).$ZoneName existe déjà"
+                continue
+            }
+
+            # 2. Création de l'enregistrement A
+            if ($PSCmdlet.ShouldProcess("$($serveur.Nom).$ZoneName -> $($serveur.IP)", "Créer l'enregistrement A")) {
+                Add-DnsServerResourceRecordA -CimSession $CimSession -ZoneName $ZoneName -Name $serveur.Nom -IPv4Address $serveur.IP -ErrorAction Stop
+                Write-AgenceLog -Message "DNS : $($serveur.Nom).$ZoneName -> $($serveur.IP) créé" -Niveau OK
+            }
+        }
+        catch {
+            Write-AgenceLog -Message "DNS : erreur sur $($serveur.Nom) : $($_.Exception.Message)" -Niveau ERREUR
+        }
+    }
+}
+
+
 
 # Fonctions rendues disponibles par le module
-Export-ModuleMember -Function Write-AgenceLog, Get-AgenceConfig, Get-AgenceCredential, Test-AgencePrerequis, New-MotDePasseTemporaire, New-AgenceUsers
+Export-ModuleMember -Function Write-AgenceLog, Get-AgenceConfig, Get-AgenceCredential, Test-AgencePrerequis, New-MotDePasseTemporaire, New-AgenceUsers, Add-AgenceDnsRecords
