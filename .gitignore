@@ -1,0 +1,12 @@
+# Identifiants chiffrés (Export-Clixml) : ne jamais les publier
+*.xml
+
+# Fichiers générés par l'outil
+Logs/
+Reports/
+*.log
+*.html
+
+# CSV de sortie (seuls les CSV d'entrée du dossier Data sont suivis)
+*.csv
+!Data/*.csv
