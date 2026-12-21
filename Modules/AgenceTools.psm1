@@ -1,0 +1,233 @@
+﻿# ==========================================================================
+# Module   : AgenceTools.psm1
+# But      : fonctions métier de l'outil d'automatisation de l'agence
+#            (configuration, authentification, AD, DNS, audit)
+# Auteur   : Timothé Rousseau - B3 IPI Toulouse
+# ==========================================================================
+
+
+# --------------------------------------------------------------------------
+# Journalisation
+# --------------------------------------------------------------------------
+function Write-AgenceLog {
+    <#
+    .SYNOPSIS
+        Affiche un message horodaté dans la console et l'écrit dans le fichier de log.
+    .PARAMETER Message
+        Le texte à journaliser.
+    .PARAMETER Niveau
+        INFO, OK, ALERTE ou ERREUR (change la couleur dans la console).
+    .EXAMPLE
+        Write-AgenceLog -Message "Utilisateur créé" -Niveau OK
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$Message,
+
+        [ValidateSet('INFO', 'OK', 'ALERTE', 'ERREUR')]
+        [string]$Niveau = 'INFO'
+    )
+
+    # Ligne au format : 2026-12-18 14:30:00 [OK] message
+    $ligne = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') [$Niveau] $Message"
+
+    # Couleur selon le niveau
+    switch ($Niveau) {
+        'OK'     { $couleur = 'Green' }
+        'ALERTE' { $couleur = 'Yellow' }
+        'ERREUR' { $couleur = 'Red' }
+        default  { $couleur = 'White' }
+    }
+    Write-Host $ligne -ForegroundColor $couleur
+
+    # Écriture dans Logs\Agence_AAAAMMJJ.log (dossier créé si besoin)
+    # -WhatIf:$false : le journal est écrit même pendant une simulation
+    $dossierLogs = Join-Path -Path (Get-Location) -ChildPath 'Logs'
+    if (-not (Test-Path -Path $dossierLogs)) {
+        New-Item -ItemType Directory -Path $dossierLogs -WhatIf:$false | Out-Null
+    }
+    $fichierLog = Join-Path -Path $dossierLogs -ChildPath "Agence_$(Get-Date -Format 'yyyyMMdd').log"
+    Add-Content -Path $fichierLog -Value $ligne -Encoding UTF8 -WhatIf:$false
+}
+
+
+# --------------------------------------------------------------------------
+# Mission 1.1 : chargement et validation de config.json
+# --------------------------------------------------------------------------
+function Get-AgenceConfig {
+    <#
+    .SYNOPSIS
+        Charge config.json, vérifie son contenu et renvoie la configuration.
+    .PARAMETER Path
+        Chemin du fichier config.json.
+    .EXAMPLE
+        $config = Get-AgenceConfig -Path .\config.json
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$Path
+    )
+
+    # 1. Le fichier doit exister
+    if (-not (Test-Path -Path $Path -PathType Leaf)) {
+        throw "Fichier de configuration introuvable : $Path"
+    }
+
+    # 2. Le fichier doit être lisible et contenir un JSON valide
+    try {
+        $texte  = Get-Content -Path $Path -Raw -ErrorAction Stop
+        $config = $texte | ConvertFrom-Json -ErrorAction Stop
+    }
+    catch {
+        throw "config.json illisible ou JSON invalide : $($_.Exception.Message)"
+    }
+
+    # 3. Les clés obligatoires doivent être renseignées
+    $clesObligatoires = @(
+        'DomainControllerIP', 'DomainName', 'DomainDN', 'CredentialFile',
+        'CsvEmployes', 'CsvServeurs', 'ReportDirectory', 'DiskWarningThresholdGB'
+    )
+    foreach ($cle in $clesObligatoires) {
+        if ([string]::IsNullOrWhiteSpace([string]$config.$cle)) {
+            throw "Clé obligatoire manquante ou vide dans config.json : $cle"
+        }
+    }
+
+    # 4. Les fichiers CSV doivent exister et ne pas être vides
+    foreach ($csv in @($config.CsvEmployes, $config.CsvServeurs)) {
+        if (-not (Test-Path -Path $csv -PathType Leaf)) {
+            throw "Fichier CSV introuvable : $csv"
+        }
+        if ((Get-Item -Path $csv).Length -eq 0) {
+            throw "Fichier CSV vide : $csv"
+        }
+    }
+
+    # 5. Le dossier des rapports est créé s'il n'existe pas
+    if (-not (Test-Path -Path $config.ReportDirectory)) {
+        New-Item -ItemType Directory -Path $config.ReportDirectory -WhatIf:$false | Out-Null
+        Write-AgenceLog -Message "Dossier de rapports créé : $($config.ReportDirectory)"
+    }
+
+    Write-AgenceLog -Message "Configuration chargée et validée" -Niveau OK
+    return $config
+}
+
+
+# --------------------------------------------------------------------------
+# Mission 1.2 : authentification sécurisée
+# --------------------------------------------------------------------------
+function Get-AgenceCredential {
+    <#
+    .SYNOPSIS
+        Récupère les identifiants admin : depuis le fichier XML chiffré s'il existe,
+        sinon avec Get-Credential (avec proposition de sauvegarde).
+    .PARAMETER CredentialFile
+        Chemin du fichier XML créé par Export-Clixml (chiffré DPAPI).
+    .EXAMPLE
+        $cred = Get-AgenceCredential -CredentialFile C:\Temp\AdminCreds.xml
+    #>
+    [CmdletBinding()]
+    [OutputType([System.Management.Automation.PSCredential])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$CredentialFile
+    )
+
+    # Cas 1 : le fichier existe -> on l'importe
+    if (Test-Path -Path $CredentialFile -PathType Leaf) {
+        try {
+            $cred = Import-Clixml -Path $CredentialFile -ErrorAction Stop
+            Write-AgenceLog -Message "Identifiants importés depuis $CredentialFile" -Niveau OK
+            return $cred
+        }
+        catch {
+            # Fichier créé par un autre utilisateur / un autre PC : DPAPI refuse
+            Write-AgenceLog -Message "Impossible de lire $CredentialFile, saisie manuelle" -Niveau ALERTE
+        }
+    }
+
+    # Cas 2 : pas de fichier -> saisie manuelle
+    $cred = Get-Credential -Message "Compte administrateur du domaine (ex : LAB\Administrator)"
+    if ($null -eq $cred) {
+        throw "Aucun identifiant saisi"
+    }
+
+    # Proposition de sauvegarde (le fichier est chiffré pour cet utilisateur et ce PC)
+    $reponse = Read-Host "Sauvegarder ces identifiants dans $CredentialFile ? (O/N)"
+    if ($reponse -eq 'O') {
+        $dossier = Split-Path -Path $CredentialFile -Parent
+        if (-not (Test-Path -Path $dossier)) {
+            New-Item -ItemType Directory -Path $dossier | Out-Null
+        }
+        $cred | Export-Clixml -Path $CredentialFile
+        Write-AgenceLog -Message "Identifiants sauvegardés dans $CredentialFile" -Niveau OK
+    }
+
+    return $cred
+}
+
+
+# --------------------------------------------------------------------------
+# Mission 1.3 : test de connectivité (AD + CimSession)
+# --------------------------------------------------------------------------
+function Test-AgencePrerequis {
+    <#
+    .SYNOPSIS
+        Vérifie l'accès à Active Directory et ouvre une CimSession vers le DC.
+        Renvoie la CimSession ouverte (réutilisée pour le DNS).
+    .PARAMETER Server
+        Adresse IP du contrôleur de domaine.
+    .PARAMETER Credential
+        Identifiants administrateur du domaine.
+    .EXAMPLE
+        $cim = Test-AgencePrerequis -Server 192.168.23.10 -Credential $cred
+    #>
+    [CmdletBinding()]
+    [OutputType([Microsoft.Management.Infrastructure.CimSession])]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ [System.Net.IPAddress]::TryParse($_, [ref]$null) })]
+        [string]$Server,
+
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.PSCredential]$Credential
+    )
+
+    # 1. Le module ActiveDirectory (RSAT) doit être présent
+    try {
+        Import-Module ActiveDirectory -ErrorAction Stop
+    }
+    catch {
+        throw "Module ActiveDirectory absent : installez les RSAT (voir README)"
+    }
+
+    # 2. Test de l'accès AD
+    try {
+        $domaine = Get-ADDomain -Server $Server -Credential $Credential -ErrorAction Stop
+        Write-AgenceLog -Message "Accès AD OK : domaine $($domaine.DNSRoot)" -Niveau OK
+    }
+    catch {
+        throw "Accès Active Directory impossible sur $Server : $($_.Exception.Message)"
+    }
+
+    # 3. Ouverture de la CimSession vers le DC
+    try {
+        $cim = New-CimSession -ComputerName $Server -Credential $Credential -ErrorAction Stop
+        Write-AgenceLog -Message "CimSession ouverte vers $Server" -Niveau OK
+    }
+    catch {
+        throw "CimSession impossible vers $Server (WinRM / TrustedHosts ?) : $($_.Exception.Message)"
+    }
+
+    return $cim
+}
+
+
+
+# Fonctions rendues disponibles par le module
+Export-ModuleMember -Function Write-AgenceLog, Get-AgenceConfig, Get-AgenceCredential, Test-AgencePrerequis
