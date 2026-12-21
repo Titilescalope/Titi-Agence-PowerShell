@@ -228,6 +228,164 @@ function Test-AgencePrerequis {
 }
 
 
+# --------------------------------------------------------------------------
+# Outil : génération d'un mot de passe temporaire complexe
+# --------------------------------------------------------------------------
+function New-MotDePasseTemporaire {
+    <#
+    .SYNOPSIS
+        Génère un mot de passe aléatoire avec majuscule, minuscule, chiffre et caractère spécial.
+    .PARAMETER Longueur
+        Nombre de caractères (12 à 32).
+    .EXAMPLE
+        $mdp = New-MotDePasseTemporaire -Longueur 14
+    #>
+    [CmdletBinding()]
+    [OutputType([string])]
+    param(
+        [ValidateRange(12, 32)]
+        [int]$Longueur = 14
+    )
+
+    $majuscules = 'ABCDEFGHJKLMNPQRSTUVWXYZ'
+    $minuscules = 'abcdefghijkmnopqrstuvwxyz'
+    $chiffres   = '23456789'
+    $speciaux   = '!@#$%*?-'
+
+    # Au moins un caractère de chaque type
+    $caracteres  = @()
+    $caracteres += $majuscules.ToCharArray() | Get-Random -Count 1
+    $caracteres += $minuscules.ToCharArray() | Get-Random -Count 1
+    $caracteres += $chiffres.ToCharArray()   | Get-Random -Count 1
+    $caracteres += $speciaux.ToCharArray()   | Get-Random -Count 1
+
+    # Le reste au hasard parmi tous les caractères
+    $tous = $majuscules + $minuscules + $chiffres + $speciaux
+    $caracteres += $tous.ToCharArray() | Get-Random -Count ($Longueur - 4)
+
+    # On mélange et on assemble
+    $melange = $caracteres | Get-Random -Count $caracteres.Count
+    return (-join $melange)
+}
+
+
+# --------------------------------------------------------------------------
+# Mission 2.1 : création des OU et des utilisateurs
+# --------------------------------------------------------------------------
+function New-AgenceUsers {
+    <#
+    .SYNOPSIS
+        Crée les OU des départements et les comptes utilisateurs listés dans employes.csv.
+        Idempotent : une OU ou un compte déjà présent est journalisé puis ignoré.
+        Supporte -WhatIf.
+    .PARAMETER CsvPath
+        Chemin du fichier employes.csv (colonnes Prenom, Nom, Departement, Titre).
+    .PARAMETER DomainDN
+        DN du domaine, ex : DC=lab,DC=local.
+    .PARAMETER DomainName
+        Nom DNS du domaine, ex : lab.local (pour l'UPN).
+    .PARAMETER Server
+        IP du contrôleur de domaine.
+    .PARAMETER Credential
+        Identifiants administrateur du domaine.
+    .EXAMPLE
+        New-AgenceUsers -CsvPath .\Data\employes.csv -DomainDN "DC=lab,DC=local" -DomainName lab.local -Server 192.168.23.10 -Credential $cred -WhatIf
+    #>
+    [CmdletBinding(SupportsShouldProcess = $true)]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [ValidatePattern('^DC=')]
+        [string]$DomainDN,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateNotNullOrEmpty()]
+        [string]$DomainName,
+
+        [Parameter(Mandatory = $true)]
+        [string]$Server,
+
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.PSCredential]$Credential
+    )
+
+    # 1. Lecture du CSV
+    $employes = Import-Csv -Path $CsvPath -Encoding UTF8
+
+    # 2. Vérification des colonnes attendues
+    $colonnes = $employes[0].PSObject.Properties.Name
+    foreach ($colonne in @('Prenom', 'Nom', 'Departement', 'Titre')) {
+        if ($colonnes -notcontains $colonne) {
+            throw "Colonne manquante dans $CsvPath : $colonne"
+        }
+    }
+
+    # 3. Traitement de chaque employé
+    foreach ($employe in $employes) {
+
+        # 3.1 Identifiant pnom : 1re lettre du prénom + nom, en minuscules
+        $login = ($employe.Prenom.Substring(0, 1) + $employe.Nom).ToLower()
+        $cheminOU = "OU=$($employe.Departement),$DomainDN"
+
+        # 3.2 Création de l'OU si elle n'existe pas
+        try {
+            $ou = Get-ADOrganizationalUnit -Filter "Name -eq '$($employe.Departement)'" -SearchBase $DomainDN -SearchScope OneLevel -Server $Server -Credential $Credential -ErrorAction Stop
+            if ($ou) {
+                Write-AgenceLog -Message "OU $($employe.Departement) déjà présente"
+            }
+            elseif ($PSCmdlet.ShouldProcess($cheminOU, "Créer l'OU")) {
+                New-ADOrganizationalUnit -Name $employe.Departement -Path $DomainDN -Server $Server -Credential $Credential -ErrorAction Stop
+                Write-AgenceLog -Message "OU $($employe.Departement) créée" -Niveau OK
+            }
+        }
+        catch {
+            Write-AgenceLog -Message "Erreur sur l'OU $($employe.Departement) : $($_.Exception.Message)" -Niveau ERREUR
+            continue
+        }
+
+        # 3.3 Création de l'utilisateur s'il n'existe pas
+        try {
+            $user = Get-ADUser -Filter "SamAccountName -eq '$login'" -Server $Server -Credential $Credential -ErrorAction Stop
+            if ($user) {
+                Write-AgenceLog -Message "Utilisateur $login déjà présent, ignoré"
+                continue
+            }
+
+            if ($PSCmdlet.ShouldProcess($login, "Créer l'utilisateur dans $cheminOU")) {
+                # Mot de passe temporaire généré (jamais écrit dans un fichier)
+                $mdpClair  = New-MotDePasseTemporaire
+                $mdpSecure = ConvertTo-SecureString -String $mdpClair -AsPlainText -Force
+
+                New-ADUser -Name "$($employe.Prenom) $($employe.Nom)" `
+                           -GivenName $employe.Prenom `
+                           -Surname $employe.Nom `
+                           -SamAccountName $login `
+                           -UserPrincipalName "$login@$DomainName" `
+                           -Title $employe.Titre `
+                           -Department $employe.Departement `
+                           -Path $cheminOU `
+                           -AccountPassword $mdpSecure `
+                           -ChangePasswordAtLogon $true `
+                           -Enabled $true `
+                           -Server $Server `
+                           -Credential $Credential `
+                           -ErrorAction Stop
+
+                Write-AgenceLog -Message "Utilisateur $login créé dans $cheminOU" -Niveau OK
+                # Affiché à l'écran seulement, pour le transmettre à l'utilisateur
+                Write-Host "    Mot de passe temporaire de $login : $mdpClair" -ForegroundColor Cyan
+            }
+        }
+        catch {
+            Write-AgenceLog -Message "Erreur sur l'utilisateur $login : $($_.Exception.Message)" -Niveau ERREUR
+        }
+    }
+}
+
+
 
 # Fonctions rendues disponibles par le module
-Export-ModuleMember -Function Write-AgenceLog, Get-AgenceConfig, Get-AgenceCredential, Test-AgencePrerequis
+Export-ModuleMember -Function Write-AgenceLog, Get-AgenceConfig, Get-AgenceCredential, Test-AgencePrerequis, New-MotDePasseTemporaire, New-AgenceUsers

@@ -46,10 +46,16 @@ catch {
 }
 
 # ---------------------------------------------------------------
-# Les missions suivantes seront ajoutées ici
+# MISSION 2 : provisionnement Active Directory
 # ---------------------------------------------------------------
 try {
-    Write-Host "Prérequis validés, prêt pour la suite" -ForegroundColor Green
+    Write-Host "`n--- Mission 2 : comptes Active Directory ---" -ForegroundColor Cyan
+    New-AgenceUsers -CsvPath $config.CsvEmployes -DomainDN $config.DomainDN -DomainName $config.DomainName `
+                    -Server $config.DomainControllerIP -Credential $cred -WhatIf:$WhatIfPreference
+}
+catch {
+    Write-AgenceLog -Message "Erreur inattendue : $($_.Exception.Message)" -Niveau ERREUR
+    exit 1
 }
 finally {
     # Fermeture de la CimSession dans tous les cas
