@@ -46,7 +46,7 @@ catch {
 }
 
 # ---------------------------------------------------------------
-# MISSION 2 : provisionnement Active Directory et DNS
+# MISSIONS 2 et 3 : provisionnement puis audit
 # ---------------------------------------------------------------
 try {
     Write-Host "`n--- Mission 2 : comptes Active Directory ---" -ForegroundColor Cyan
@@ -55,6 +55,11 @@ try {
 
     Write-Host "`n--- Mission 2 : enregistrements DNS ---" -ForegroundColor Cyan
     Add-AgenceDnsRecords -CsvPath $config.CsvServeurs -ZoneName $config.DomainName -CimSession $cim -WhatIf:$WhatIfPreference
+
+    Write-Host "`n--- Mission 3 : audit réseau et système ---" -ForegroundColor Cyan
+    $audit = Invoke-AgenceAudit -CsvPath $config.CsvServeurs -DnsServer $config.DomainControllerIP -DomainName $config.DomainName `
+                                -Credential $cred -SeuilDisqueGo $config.DiskWarningThresholdGB -ReportDirectory $config.ReportDirectory
+    $audit | Format-Table -AutoSize
 }
 catch {
     Write-AgenceLog -Message "Erreur inattendue : $($_.Exception.Message)" -Niveau ERREUR

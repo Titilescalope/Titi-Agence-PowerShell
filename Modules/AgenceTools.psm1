@@ -442,6 +442,150 @@ function Add-AgenceDnsRecords {
 }
 
 
+# --------------------------------------------------------------------------
+# Mission 3 : audit réseau et système
+# --------------------------------------------------------------------------
+function Invoke-AgenceAudit {
+    <#
+    .SYNOPSIS
+        Teste chaque serveur (DNS, ping, ports 5985 et 3389), récupère à distance l'espace
+        libre sur C: et l'état des services DNS et NTDS, puis exporte un rapport CSV horodaté.
+    .PARAMETER CsvPath
+        Chemin du fichier serveurs.csv (colonnes Nom, IP).
+    .PARAMETER DnsServer
+        IP du DNS à interroger (le contrôleur de domaine).
+    .PARAMETER DomainName
+        Nom du domaine, ajouté au nom du serveur pour la résolution DNS.
+    .PARAMETER Credential
+        Identifiants pour le remoting (Invoke-Command).
+    .PARAMETER SeuilDisqueGo
+        Seuil d'alerte en Go pour l'espace libre sur C:.
+    .PARAMETER ReportDirectory
+        Dossier où écrire le rapport.
+    .EXAMPLE
+        Invoke-AgenceAudit -CsvPath .\Data\serveurs.csv -DnsServer 192.168.23.10 -DomainName lab.local -Credential $cred -SeuilDisqueGo 15 -ReportDirectory .\Reports
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Leaf })]
+        [string]$CsvPath,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DnsServer,
+
+        [Parameter(Mandatory = $true)]
+        [string]$DomainName,
+
+        [Parameter(Mandatory = $true)]
+        [System.Management.Automation.PSCredential]$Credential,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateRange(1, 1000)]
+        [int]$SeuilDisqueGo,
+
+        [Parameter(Mandatory = $true)]
+        [ValidateScript({ Test-Path -Path $_ -PathType Container })]
+        [string]$ReportDirectory
+    )
+
+    $serveurs = Import-Csv -Path $CsvPath -Encoding UTF8
+    $resultats = @()
+
+    foreach ($serveur in $serveurs) {
+        Write-AgenceLog -Message "Audit de $($serveur.Nom) ($($serveur.IP))"
+
+        # 1. Résolution DNS en interrogeant le DC
+        try {
+            $nomComplet = "$($serveur.Nom).$DomainName"
+            $dns = Resolve-DnsName -Name $nomComplet -Server $DnsServer -Type A -ErrorAction Stop
+            $resolutionDns = $dns[0].IPAddress
+        }
+        catch {
+            $resolutionDns = 'ECHEC'
+        }
+
+        # 2. Ping
+        $ping = Test-Connection -ComputerName $serveur.IP -Count 1 -Quiet
+
+        # 3. Ports WinRM (5985) et RDP (3389)
+        $portWinRM = Test-NetConnection -ComputerName $serveur.IP -Port 5985 -InformationLevel Quiet -WarningAction SilentlyContinue
+        $portRDP   = Test-NetConnection -ComputerName $serveur.IP -Port 3389 -InformationLevel Quiet -WarningAction SilentlyContinue
+
+        # 4. Audit système à distance, seulement si WinRM répond
+        $disqueLibreGo = 'N/A'
+        $statutDisque  = 'N/A'
+        $serviceDNS    = 'N/A'
+        $serviceNTDS   = 'N/A'
+
+        if ($portWinRM) {
+            $session = $null
+            try {
+                $session = New-PSSession -ComputerName $serveur.IP -Credential $Credential -ErrorAction Stop
+
+                $infos = Invoke-Command -Session $session -ErrorAction Stop -ScriptBlock {
+                    # Espace libre sur C: en Go
+                    $disque = Get-CimInstance -ClassName Win32_LogicalDisk -Filter "DeviceID='C:'"
+                    $libre  = [math]::Round($disque.FreeSpace / 1GB, 2)
+
+                    # État des services (Absent si le rôle n'est pas installé)
+                    $dns  = Get-Service -Name DNS  -ErrorAction SilentlyContinue
+                    $ntds = Get-Service -Name NTDS -ErrorAction SilentlyContinue
+
+                    [PSCustomObject]@{
+                        LibreGo = $libre
+                        DNS     = if ($dns)  { $dns.Status.ToString() }  else { 'Absent' }
+                        NTDS    = if ($ntds) { $ntds.Status.ToString() } else { 'Absent' }
+                    }
+                }
+
+                $disqueLibreGo = $infos.LibreGo
+                $serviceDNS    = $infos.DNS
+                $serviceNTDS   = $infos.NTDS
+
+                # Alerte si l'espace libre est sous le seuil
+                if ($infos.LibreGo -lt $SeuilDisqueGo) {
+                    $statutDisque = 'ALERTE'
+                    Write-AgenceLog -Message "$($serveur.Nom) : seulement $($infos.LibreGo) Go libres sur C:" -Niveau ALERTE
+                }
+                else {
+                    $statutDisque = 'OK'
+                }
+            }
+            catch {
+                Write-AgenceLog -Message "Remoting impossible sur $($serveur.Nom) : $($_.Exception.Message)" -Niveau ERREUR
+            }
+            finally {
+                # Fermeture de la session dans tous les cas
+                if ($session) { Remove-PSSession -Session $session -WhatIf:$false }
+            }
+        }
+
+        # 5. Une ligne de rapport par serveur
+        $resultats += [PSCustomObject]@{
+            Serveur        = $serveur.Nom
+            IP             = $serveur.IP
+            ResolutionDNS  = $resolutionDns
+            Ping           = $ping
+            Port5985_WinRM = $portWinRM
+            Port3389_RDP   = $portRDP
+            DisqueC_LibreGo = $disqueLibreGo
+            StatutDisque   = $statutDisque
+            Service_DNS    = $serviceDNS
+            Service_NTDS   = $serviceNTDS
+        }
+    }
+
+    # 6. Export du rapport horodaté
+    $nomRapport = "Audit_Agence_$(Get-Date -Format 'yyyyMMdd_HHmm').csv"
+    $cheminRapport = Join-Path -Path $ReportDirectory -ChildPath $nomRapport
+    $resultats | Export-Csv -Path $cheminRapport -NoTypeInformation -Encoding UTF8 -Delimiter ';' -WhatIf:$false
+
+    Write-AgenceLog -Message "Rapport d'audit exporté : $cheminRapport" -Niveau OK
+    return $resultats
+}
+
+
 
 # Fonctions rendues disponibles par le module
-Export-ModuleMember -Function Write-AgenceLog, Get-AgenceConfig, Get-AgenceCredential, Test-AgencePrerequis, New-MotDePasseTemporaire, New-AgenceUsers, Add-AgenceDnsRecords
+Export-ModuleMember -Function Write-AgenceLog, Get-AgenceConfig, Get-AgenceCredential, Test-AgencePrerequis, New-MotDePasseTemporaire, New-AgenceUsers, Add-AgenceDnsRecords, Invoke-AgenceAudit
